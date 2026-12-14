@@ -1,0 +1,274 @@
+
+# ============================================================================
+# Rifaximin SSD x ethanol: liver RNA-seq differential expression analysis
+# Jeevan Braggs | Wolstenholme lab, Dept. of Pharmacology & Toxicology, VCU
+#
+# NOTE: This is a reconstructed script. RStudio's history is a rolling buffer
+# and dropped parts of the original session, so the code was rebuilt from the
+# session record. Expected outputs from the original runs are noted in
+# comments after each result.
+#
+# Scope: liver, vehicle vs. low dose, analyzed separately by sex.
+# Data are not included in this repository (unpublished study).
+# Each section notes what it established.
+# ============================================================================
+ 
+library(DESeq2)
+ 
+# ============================================================================
+# 1. LIVER — verifying the problem in the delivered CSVs
+#    Established: all six comparisons shared one dispersion estimate.
+# ============================================================================
+ 
+files <- list.files("data", pattern = "\\.csv$", full.names = TRUE)
+names(files) <- basename(files)
+dat <- lapply(files, read.csv)
+ 
+# (a) Back-calculate the standard error implied by each logFC / p-value pair.
+#     SE = |logFC| / qnorm(1 - p/2), inverting the Wald test.
+#     Males and females returned near-identical SEs -> shared noise model.
+se_from <- function(x) abs(x$deseq_logFC) / qnorm(1 - x$deseq_pvalue / 2)
+sapply(dat, function(x) median(se_from(x), na.rm = TRUE))
+ 
+# (b) logFC spread per comparison
+sapply(dat, function(x) IQR(x$deseq_logFC, na.rm = TRUE))
+ 
+# (c) baseMean identical across files -> one shared DESeqDataSet
+identical(dat[[1]]$baseMean, dat[[2]]$baseMean)
+ 
+# (d) MA plot
+x <- dat[[1]]
+plot(log10(x$baseMean), x$deseq_logFC, pch = ".",
+     xlab = "log10 baseMean", ylab = "log2 fold change")
+ 
+# ============================================================================
+# 2. LIVER — the fix: refit per sex
+#    Established: separating the sexes moved all six comparisons in the
+#    predicted direction. Males up, females down.
+# ============================================================================
+ 
+se   <- readRDS("data/counts/salmon.merged.gene.SummarizedExperiment.rds")
+meta <- read.csv("data/samplesheetLiver.csv", fileEncoding = "UTF-8-BOM")
+ 
+setdiff(colnames(se), meta$sample)   # Plate02-67, in counts but not metadata
+ 
+# Lab instruction: start with vehicle + low dose. Plate02-45 is the
+# confirmed outlier from the sample-distance heatmap.
+keep  <- meta$sample[meta$ABX %in% c("vehicle", "low") & meta$sample != "Plate02-45"]
+se2   <- se[, keep]
+meta2 <- meta[match(keep, meta$sample), ]
+ 
+meta2$group <- factor(paste(meta2$ethanol, meta2$ABX, sep = "_"),
+                      levels = c("h2o_vehicle", "ethanol_vehicle",
+                                 "h2o_low", "ethanol_low"))
+ 
+cts <- round(as.matrix(assay(se2, "counts")))
+storage.mode(cts) <- "integer"
+ 
+make_dds <- function(sx) {
+  i <- meta2$sex == sx
+  d <- DESeqDataSetFromMatrix(cts[, i], meta2[i, ], design = ~ group)
+  d <- d[rowSums(counts(d) >= 10) >= 3, ]       # lab's filter
+  DESeq(d)
+}
+ 
+dds_m <- make_dds("male")
+dds_f <- make_dds("female")
+ 
+# The lab's three contrasts. Note Combo is the COMBINED effect
+# (both treatments vs neither), not the interaction term.
+get3 <- function(d) list(
+  Ethanol = results(d, contrast = c("group", "ethanol_vehicle", "h2o_vehicle")),
+  ABX     = results(d, contrast = c("group", "h2o_low",         "h2o_vehicle")),
+  Combo   = results(d, contrast = c("group", "ethanol_low",     "h2o_vehicle"))
+)
+ 
+res_m <- get3(dds_m)
+res_f <- get3(dds_f)
+ 
+sapply(c(res_f, res_m), function(r) mean(r$pvalue < 0.05, na.rm = TRUE))
+# Female 0.026 / 0.193 / 0.078   Male 0.027 / 0.046 / 0.071
+ 
+png("output/pvalue_histograms_refit2.png", width = 1200, height = 800)
+par(mfrow = c(2, 3))
+for (n in names(res_f)) hist(res_f[[n]]$pvalue, breaks = 50,
+    main = paste("Female —", n), xlab = "p-value")
+for (n in names(res_m)) hist(res_m[[n]]$pvalue, breaks = 50,
+    main = paste("Male —", n), xlab = "p-value")
+dev.off(); par(mfrow = c(1, 1))
+ 
+# ============================================================================
+# 3. LIVER — permutation null
+#    Established: mean 0.040 over 10 male draws, but range 0.0125-0.0996.
+#    The spread, not the mean, was the finding.
+#    (An initial 3-draw version gave a misleadingly low male mean. Discarded.)
+# ============================================================================
+ 
+perm_null <- function(dds, n = 10) {
+  sapply(1:n, function(s) {
+    set.seed(s)
+    d <- dds
+    g <- as.character(d$group)
+    d$group <- factor(sample(g), levels = levels(dds$group))
+    d <- DESeq(d, quiet = TRUE)
+    r <- results(d, contrast = c("group", "ethanol_vehicle", "h2o_vehicle"))
+    mean(r$pvalue < 0.05, na.rm = TRUE)
+  })
+}
+ 
+null_m <- perm_null(dds_m, n = 10)
+null_f <- perm_null(dds_f, n = 10)
+round(null_m, 4); mean(null_m)
+round(null_f, 4); mean(null_f)
+ 
+# ============================================================================
+# 4. LIVER — ComBat-seq
+#    Established: over-corrected. Female ABX fell 0.193 -> 0.057, essentially
+#    to noise, because 5 of 6 female redo samples sit in vehicle cells, so
+#    ComBat cannot separate batch from treatment there.
+# ============================================================================
+ 
+# BiocManager::install("sva")
+library(sva)
+ 
+meta$batch <- factor(ifelse(grepl("Redo", meta$sample), "redo", "original"),
+                     levels = c("original", "redo"))
+meta$master_group <- factor(paste(meta$sex, meta$ethanol, meta$ABX, sep = "_"))
+ 
+cts_all <- round(as.matrix(assay(se[, meta$sample], "counts")))
+storage.mode(cts_all) <- "integer"
+ 
+print(with(meta, table(master_group, batch)))   # inspect before trusting
+ 
+adj <- ComBat_seq(counts = cts_all, batch = meta$batch, group = meta$master_group)
+storage.mode(adj) <- "integer"
+saveRDS(adj, "data/counts/counts_combat_adjusted.rds")
+ 
+# Batch label for the analyzed subset (used by the PCA below and Section 5)
+meta2$batch <- factor(ifelse(grepl("Redo", meta2$sample), "redo", "original"),
+                      levels = c("original", "redo"))
+ 
+adj2  <- adj[, keep]
+make_dds_adj <- function(sx) {
+  m <- droplevels(meta2[meta2$sex == sx, , drop = FALSE])
+  d <- DESeqDataSetFromMatrix(adj2[, m$sample, drop = FALSE], m, design = ~ group)
+  d <- d[rowSums(counts(d) >= 10) >= 3, ]
+  DESeq(d)
+}
+dds_f_cb <- make_dds_adj("female"); res_f_cb <- get3(dds_f_cb)
+dds_m_cb <- make_dds_adj("male");   res_m_cb <- get3(dds_m_cb)
+sapply(c(res_f_cb, res_m_cb), function(r) mean(r$pvalue < 0.05, na.rm = TRUE))
+# Female 0.015 / 0.057 / 0.013   Male 0.014 / 0.028 / 0.027
+ 
+# Did the batch structure go? Checked WITHIN sex — PC1 across both sexes is
+# uninformative because sex and batch are associated.
+vsd_f <- vst(dds_f_cb, blind = TRUE)
+pc    <- prcomp(t(assay(vsd_f)))
+png("output/pca_female_after_combat.png", width = 900, height = 900)
+pairs(pc$x[, 1:4], col = as.integer(dds_f_cb$batch) + 1, pch = 19)
+dev.off()
+ 
+# NOTE: do NOT permute these adjusted counts with the same labels used in the
+# correction — the correction has already seen them. Circular.
+ 
+# ============================================================================
+# 5. LIVER — batch in the design (the alternative)
+#    Established: removes the batch while preserving signal ComBat destroyed.
+#    Female ABX 0.116 vs ComBat's 0.057.
+# ============================================================================
+ 
+cts2 <- cts[, meta2$sample]
+ 
+make_dds_batch <- function(sx) {
+  m <- droplevels(meta2[meta2$sex == sx, , drop = FALSE])
+  X <- model.matrix(~ batch + group, data = m)
+  stopifnot(qr(X)$rank == ncol(X))              # identifiability check
+  d <- DESeqDataSetFromMatrix(cts2[, m$sample, drop = FALSE], m,
+                              design = ~ batch + group)
+  d <- d[rowSums(counts(d) >= 10) >= 3, ]
+  DESeq(d)
+}
+ 
+dds_f_b <- make_dds_batch("female"); res_f_b <- get3(dds_f_b)
+dds_m_b <- make_dds_batch("male")    # only 1 redo male — term is fragile
+res_m_b <- get3(dds_m_b)
+sapply(c(res_f_b, res_m_b), function(r) mean(r$pvalue < 0.05, na.rm = TRUE))
+# Female 0.017 / 0.116 / 0.016   Male 0.029 / 0.042 / 0.073
+ 
+# ============================================================================
+# 6. LIVER — candidate elimination for the ramp
+#    All of these left the ramp intact.
+# ============================================================================
+ 
+# (a) Cook's filtering off
+r_nocook <- results(dds_m, contrast = c("group","ethanol_vehicle","h2o_vehicle"),
+                    cooksCutoff = FALSE)
+mean(r_nocook$pvalue < 0.05, na.rm = TRUE)
+ 
+# (b) Independent filtering off
+r_nofilt <- results(dds_m, contrast = c("group","ethanol_vehicle","h2o_vehicle"),
+                    independentFiltering = FALSE)
+mean(r_nofilt$pvalue < 0.05, na.rm = TRUE)
+ 
+# (c) edgeR — different package, same answer (0.0262 vs DESeq2's 0.0274)
+library(edgeR)
+i  <- meta2$sex == "male"
+dge <- DGEList(counts = cts2[, i], group = meta2$group[i])
+dge <- dge[filterByExpr(dge), , keep.lib.sizes = FALSE]
+dge <- calcNormFactors(dge)
+des <- model.matrix(~ group, data = meta2[i, ])
+dge <- estimateDisp(dge, des)
+fit <- glmQLFit(dge, des)
+qlf <- glmQLFTest(fit, coef = 2)
+mean(qlf$table$PValue < 0.05)
+ 
+# (d) Vehicle-only fit — removes dose pooling. Still ramps (0.0217).
+mv <- droplevels(meta2[meta2$sex == "male" & meta2$ABX == "vehicle", ])
+d_v <- DESeqDataSetFromMatrix(cts2[, mv$sample], mv, design = ~ ethanol)
+d_v <- d_v[rowSums(counts(d_v) >= 10) >= 3, ]
+d_v <- DESeq(d_v)
+mean(results(d_v)$pvalue < 0.05, na.rm = TRUE)
+ 
+# (e) Shrinkage magnitude — too small to matter (1.105 / 1.080)
+dm <- mcols(dds_m); median(dm$dispersion / dm$dispGeneEst, na.rm = TRUE)
+df <- mcols(dds_f); median(df$dispersion / df$dispGeneEst, na.rm = TRUE)
+ 
+# (f) High-expression genes only — still ramps (0.0204, n = 9231)
+r  <- res_m$Ethanol
+hi <- r[which(r$baseMean > 100), ]
+mean(hi$pvalue < 0.05, na.rm = TRUE); nrow(hi)
+ 
+# ============================================================================
+# 7. SIMULATION CONTROL — idealized null at the real design
+#    Established: 5.8% at p<0.05 with a spike-then-flat histogram.
+#    DESeq2 is mildly ANTI-conservative at n=6 with this design on ideal data.
+#    Rules out sample size and the analysis code.
+# ============================================================================
+ 
+n_genes <- 15000; n_per <- 6; n_draws <- 20
+levs <- c("h2o_vehicle", "ethanol_vehicle", "h2o_low", "ethanol_low")
+ 
+sim_once <- function(seed) {
+  set.seed(seed)
+  d <- makeExampleDESeqDataSet(n = n_genes, m = n_per * length(levs), betaSD = 0)
+  d$group <- factor(rep(levs, each = n_per), levels = levs)
+  design(d) <- ~ group
+  d <- d[rowSums(counts(d) >= 10) >= 3, ]
+  d <- DESeq(d, quiet = TRUE)
+  lapply(list(Ethanol = c("ethanol_vehicle","h2o_vehicle"),
+              ABX     = c("h2o_low","h2o_vehicle"),
+              Combo   = c("ethanol_low","h2o_vehicle")),
+         function(k) results(d, contrast = c("group", k))$pvalue)
+}
+ 
+sims <- lapply(1:n_draws, sim_once)
+frac <- sapply(sims, function(s) sapply(s, function(p) mean(p < 0.05, na.rm = TRUE)))
+round(t(frac), 4); round(rowMeans(frac), 4)   # 0.0589 / 0.0581 / 0.0580
+ 
+png("output/pvalue_histograms_simulation.png", width = 1200, height = 400)
+par(mfrow = c(1, 3))
+for (nm in c("Ethanol","ABX","Combo"))
+  hist(unlist(lapply(sims, `[[`, nm)), breaks = 50,
+       main = paste("Simulated null —", nm), xlab = "p-value")
+dev.off(); par(mfrow = c(1, 1))
+ 
